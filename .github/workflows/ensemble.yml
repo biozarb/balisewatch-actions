@@ -1,0 +1,102 @@
+name: Ingestion ensemble IA (AIFS ENS) - résumés archivés et Tendance
+
+# Porté de `ensemble-resume.yml` (ancien dépôt). Conception : projet Claude,
+# `claude/conception-profil-du-jour-06-12.md`.
+#
+# L'Action FAIT LE TRAVAIL (lecture de l'ensemble chez dynamical.org, résumés par cellule,
+# écriture sur R2). Rien ne tourne sur un serveur : ce n'est pas un travail de VPS (2 vCores
+# partagés avec collect et score), et il n'y a rien à guetter : l'historique est rejouable.
+#
+# ── LE CRON N'EST QU'UN RATTRAPAGE, ET C'EST VOULU ──
+# Un cron GitHub saute des créneaux. Ici ce n'est pas grave : chaque passage relit les DEUX
+# derniers jours et n'écrit que les objets absents. Un créneau sauté est donc comblé au
+# passage suivant, et un run déjà archivé n'est jamais réécrit (clé = schéma + run).
+#
+# Deux runs par jour (00 z et 12 z), pas quatre : ~2,6 Mo par run (v2), donc ~5 Mo/jour,
+# ~1,9 Go/an. Passer à quatre runs doublerait ce chiffre ; c'est un choix de Yann, pas une
+# optimisation.
+#
+# ⚠️ R2 est déjà au-dessus du palier gratuit de 10 Go (garde-fou rouge). Ce workflow ajoute
+# ~1,9 Go/an dans le seau `model-verif`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      depuis:
+        description: "Rattrapage depuis cette date UTC (AAAA-MM-JJ). Vide = les deux derniers jours."
+        required: false
+        type: string
+      heures:
+        description: "Heures UTC de run retenues (défaut 0,12)"
+        required: false
+        default: "0,12"
+        type: string
+      dry_run:
+        description: "Essai à blanc (DRY_RUN=1) : lit et calcule tout, n'écrit rien"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "37 11,23 * * *"   # UTC : après la publication des runs 00 z et 12 z
+
+concurrency:
+  group: ensemble-resume
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resumes:
+    # ⛔ Bascule (lot C4) : l'ancien dépôt écrit encore dans les MÊMES seaux (`model-verif`
+    # et le seau public des grilles). Tant que `INGESTION_ENSEMBLE` ne vaut pas `1` (variable
+    # de dépôt), le cron ne fait rien ; seul un lancement manuel passe, en DRY_RUN par défaut.
+    # Variable DÉDIÉE, pas `INGESTION_CARTES` : cette chaîne ne publie aucune carte et se
+    # bascule seule, le jour où `ensemble-resume.yml` est désactivé dans l'ancien dépôt.
+    # Poser la variable ET désactiver l'ancien workflow le même jour, jamais l'un sans l'autre.
+    if: github.event_name == 'workflow_dispatch' || vars.INGESTION_ENSEMBLE == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # 03/08/2026 : sans ça, `print()` est bufferisé par blocs quand la sortie ne va pas vers
+      # un terminal, et le cadre DIMENSIONNEMENT / la ligne [compteurs] n'apparaissent qu'à
+      # la fin, sur un run qui a déjà écrit.
+      PYTHONUNBUFFERED: "1"
+      # Essai à blanc : posé par l'entrée `dry_run` d'un lancement manuel (vrai par défaut).
+      # L'archive est tout de même RELUE (Class B) : plan fidèle, Tendance réelle, rien d'écrit.
+      DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '1' || '' }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: model-verif
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: biozarb/Backend
+          ssh-key: ${{ secrets.BACKEND_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # Dépendances lourdes (dynamical-catalog, xarray) : extra `ingestion`. `--frozen` : le
+      # verrou fait foi, aucun résolveur en route.
+      - run: uv sync --frozen --extra ingestion
+
+      - name: Banc hors ligne
+        run: uv run --frozen --extra ingestion pytest -q tests/ensemble -p no:cacheprovider
+
+      - name: Archiver les résumés
+        run: |
+          DEPUIS="${{ inputs.depuis }}"
+          if [ -z "$DEPUIS" ]; then DEPUIS="$(date -u -d '2 days ago' +%F)"; fi
+          uv run --frozen --extra ingestion python -m balisewatch.ingestion.ensemble resume \
+            --r2 --depuis "$DEPUIS" --heures "${{ inputs.heures || '0,12' }}"
+
+      # Tendance J+0 -> J+15 (Profil du jour, P4, 07/12/2026) : relit le DERNIER run du jeu
+      # complet et publie un JSON public dans le seau des grilles
+      # (ensemble/tendance/latest.json), que `workers/tendance` relit toutes les 3 h. Tourne
+      # même si l'archivage d'un vieux run a échoué : la Tendance ne dépend que du plus récent.
+      - name: Publier la tendance
+        if: ${{ !cancelled() }}
+        env:
+          R2_BUCKET_PUBLIC: ${{ vars.R2_BUCKET_WIND }}
+        run: uv run --frozen --extra ingestion python -m balisewatch.ingestion.ensemble tendance --r2 --publier

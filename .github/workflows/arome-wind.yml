@@ -1,0 +1,77 @@
+name: Ingestion AROME vent
+
+# Calque « champ de vent » : ingère les paquets GRIB AROME (SP1 sol + IP1 altitude),
+# sous-échantillonne et publie des tuiles WindGrid. Porté de l'ancien dépôt
+# (.github/workflows/arome-wind.yml, arome-wind/ingest.py).
+# Runs AROME toutes les 3 h, publiés ~2 h après -> on lance décalé de 2 h.
+
+on:
+  schedule:
+    - cron: "0 2,5,8,11,14,17,20,23 * * *"   # UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Essai à blanc (DRY_RUN=1) : calcule tout, n'écrit rien"
+        type: boolean
+        default: true
+
+concurrency:
+  group: arome-wind
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ingest:
+    # ⛔ Bascule (lot C2) : l'ancien dépôt publie encore dans les MÊMES buckets. Tant que
+    # `INGESTION_CARTES` ne vaut pas `1` (variable de dépôt), les crons ne font rien ; seul un
+    # lancement manuel passe, en DRY_RUN par défaut. Poser la variable ET désactiver le
+    # workflow de l'ancien dépôt le même jour, jamais l'un sans l'autre.
+    if: github.event_name == 'workflow_dispatch' || vars.INGESTION_CARTES == '1'
+    runs-on: ubuntu-latest
+    # horizon 48 h -> ~4,4 Go de GRIB téléchargés/parsés par run
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: biozarb/Backend
+          ssh-key: ${{ secrets.BACKEND_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # Dépendances lourdes (eccodes, omfiles, scipy, matplotlib) : extra `ingestion`, hors de
+      # l'image de l'API. `--frozen` : le verrou fait foi, aucun résolveur en route (leçon de
+      # la panne du 10/11 sur les isobares : pip qui prend un botocore incompatible).
+      - run: uv sync --frozen --extra ingestion
+      - name: Ingestion AROME vent
+        env:
+          # 03/08/2026 - sans ça, `print()` est bufferisé par blocs de 8 Ko quand la sortie ne
+          # va pas vers un terminal : les logs du run n'apparaissent qu'À LA FIN, d'un seul
+          # coup. Or le garde-fou n°1 repose sur la lecture du cadre DIMENSIONNEMENT et de la
+          # ligne [compteurs] : les lire APRÈS coup, sur un run qui a déjà écrit, c'est se
+          # priver de la seule occasion de couper.
+          PYTHONUNBUFFERED: "1"
+          # Essai à blanc : posé par l'entrée `dry_run` d'un lancement manuel (vrai par défaut).
+          DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '1' || '' }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          # ── Bascule Supabase -> R2, une chaîne à la fois (03/08/2026) ──
+          # `STORAGE_BACKEND` est une VARIABLE de dépôt (Settings -> Variables), pas un secret :
+          # elle n'a rien de confidentiel et on veut la voir dans l'interface. Valeurs :
+          # `supabase` (défaut si vide), `r2`, ou `both` (double écriture, utile seulement pour
+          # les clés horodatées des isobares, cf. sources/stockage §3). Basculer CETTE chaîne =
+          # changer cette variable, rien d'autre. Revenir en arrière aussi.
+          #
+          # ⚠️ Le jeton R2 doit être restreint AU SEUL bucket, en portée « lecture/écriture
+          # objet », jamais « administrateur ».
+          # ⚠️ « Re-run jobs » rejoue l'ANCIEN commit : après un push, utiliser « Run
+          # workflow », sinon on croit que le patch ne marche pas (piège du 30/07, 798 tuiles
+          # recréées).
+          STORAGE_BACKEND: ${{ vars.STORAGE_BACKEND_WIND }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET_WIND }}
+        run: uv run --frozen --extra ingestion python -m balisewatch.ingestion.arome_wind

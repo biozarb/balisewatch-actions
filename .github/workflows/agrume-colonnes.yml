@@ -1,0 +1,135 @@
+name: Ingestion AGRUME - colonnes aux balises (produit A) + grille 3D (produit B)
+
+# Porté de `agrume-colonnes.yml` (ancien dépôt, lot C4).
+#
+# ── QUI DÉCIDE QUAND, ET QUI FAIT LE TRAVAIL : ce n'est pas le même ──
+# Les guets AROME (`workers/agrume/pollers.py`, cible `AGRUME_DISPATCH`) DÉCIDENT : dès que
+# les paquets d'un run sont tous publiés, ils déclenchent ce workflow en `workflow_dispatch`
+# avec `{"run": "<run ISO>"}`. L'Action FAIT LE TRAVAIL : ~7,4 Go de GRIB par run, un seul
+# fichier sur le disque à la fois. Le serveur ne touche jamais un GRIB.
+#
+# ── LE CRON N'EST QU'UN FILET ──
+# Un cron GitHub saute des créneaux et part en retard ; il rattrape un dispatch perdu. Les
+# deux peuvent viser le même run : `concurrency` les met en file (jamais en parallèle), et
+# l'ingestion choisit TOUJOURS le run sur la couverture réelle (`--run-vise` ne décide rien,
+# il rend l'écart visible dans l'index).
+#
+# Ordre des écritures, et c'est un contrat : produit A (archive, immuable) puis sa purge
+# glissante de 7 jours, PUIS le produit B (jetable, sous filet : le run reste vert s'il
+# échoue), avec la rallonge IFS 54 -> 144 h cousue dans la même passe.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Run AROME visé (ex. 2026-08-10T09:00:00Z) - indicatif, l'ingestion revérifie la couverture réelle"
+        required: false
+        type: string
+      max_heures:
+        description: "Horizon en heures (défaut 24)"
+        required: false
+        default: "24"
+        type: string
+      sans_ifs:
+        description: "Ne PAS coudre la rallonge IFS 54 -> 144 h (lot L22b, fenêtre du 07/09)"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Essai à blanc (DRY_RUN=1) : télécharge et calcule tout, n'écrit rien. Forcé tant que INGESTION_AGRUME ne vaut pas 1."
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "20 4,7,10,13,16,19,22,1 * * *"   # UTC
+
+concurrency:
+  group: agrume-colonnes
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ingest:
+    # ⛔ Bascule (lot C4) : l'ancien dépôt écrit encore les MÊMES clés (`agrume/colonnes/…`,
+    # `agrume/grille/…`, index compris) dans le MÊME seau. Deux écrivains sur l'index du
+    # produit B se volent leurs purges. Tant que `INGESTION_AGRUME` ne vaut pas `1` (variable
+    # de dépôt) :
+    #   · le cron ne fait rien ;
+    #   · un dispatch (manuel, ou un guet qui viserait déjà ce dépôt) passe, mais en DRY_RUN
+    #     FORCÉ (voir `DRY_RUN` plus bas) et sans ping du voyant.
+    # Variable DÉDIÉE : cette chaîne se bascule seule, le jour où `agrume-colonnes.yml` est
+    # désactivé dans l'ancien dépôt et `AGRUME_DISPATCH` pointé ici. Les trois le même jour.
+    # ⓘ `dry_run` vaut `false` par défaut, au contraire des autres ingestions : les guets
+    # n'envoient que `run`, et un défaut à `true` rendrait muette chaque ingestion réelle.
+    if: github.event_name == 'workflow_dispatch' || vars.INGESTION_AGRUME == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUNBUFFERED: "1"
+      DRY_RUN: ${{ (vars.INGESTION_AGRUME != '1' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) && '1' || '' }}
+      STORAGE_BACKEND: r2
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      # L'ancien workflow posait `R2_BUCKET` ; le `Storage` d'AGRUME lit `AGRUME_R2_BUCKET`
+      # (vide = balise-watch-grids, cf. `sources/stockage_agrume.py`).
+      R2_BUCKET: ${{ vars.R2_BUCKET_WIND }}
+      AGRUME_R2_BUCKET: ${{ vars.R2_BUCKET_WIND }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: biozarb/Backend
+          ssh-key: ${{ secrets.BACKEND_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # eccodes et numpy : extra `ingestion`. `--frozen` : le verrou fait foi.
+      - run: uv sync --frozen --extra ingestion
+
+      # ⚠️ AVANT de télécharger 7 Go : les artefacts figés (orographie, axe des balises) sont
+      # revérifiés par leurs sha256 (`test_agrume_orographie`, `test_agrume_balises`), comme
+      # les `freeze_*.py --verifier` de l'ancien workflow, avec tous les bancs hors ligne
+      # d'AGRUME. Les bancs de parité contre l'ancien dépôt sautent ici (il n'est pas là).
+      - name: Bancs hors ligne (artefacts figés compris)
+        run: uv run --frozen --extra ingestion pytest -q tests/agrume -p no:cacheprovider
+
+      - name: Ingérer les colonnes
+        run: |
+          uv run --frozen --extra ingestion python -m balisewatch.ingestion.agrume_colonnes \
+            --max-heures "${{ inputs.max_heures || '24' }}" \
+            --run-vise "${{ inputs.run || '' }}" \
+            ${{ inputs.sans_ifs && '--sans-ifs' || '' }} \
+            --sortie "$RUNNER_TEMP/agrume"
+
+      - name: Disque restant après le run
+        if: always()
+        run: df -h / | tail -1
+
+      # ── Voyant : seulement sur dispatch (le chemin normal) et seulement une fois basculé ──
+      # Le cron est un filet : son succès ne prouve pas que les guets déclenchent encore.
+      # Avant la bascule, l'ancien dépôt tient le voyant : deux sources sur le même check
+      # le rendraient illisible.
+      - name: Voyant healthchecks - succès
+        if: success() && github.event_name == 'workflow_dispatch' && vars.INGESTION_AGRUME == '1'
+        env:
+          HC: ${{ secrets.HEALTHCHECK_AGRUME_URL }}
+        run: |
+          if [ -z "$HC" ]; then
+            echo "⚠️ HEALTHCHECK_AGRUME_URL absent - AUCUNE surveillance."
+            echo "   Le run a réussi, mais rien ne le saura si le suivant échoue."
+            exit 0
+          fi
+          curl -fsS -m 10 --retry 3 -o /dev/null "$HC"
+          echo "voyant : ping de succès envoyé"
+
+      - name: Voyant healthchecks - échec
+        if: failure() && github.event_name == 'workflow_dispatch' && vars.INGESTION_AGRUME == '1'
+        env:
+          HC: ${{ secrets.HEALTHCHECK_AGRUME_URL }}
+        run: |
+          [ -n "$HC" ] || exit 0
+          curl -fsS -m 10 --retry 3 -o /dev/null "$HC/fail" || true
+          echo "voyant : ping d'échec envoyé"
